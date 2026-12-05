@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "io.github.vekhyat.swipe-switcher",
-  "name": "Swipe Switcher",
-  "version": "1.1.0",
+  "id": "io.github.vekhyat.glide",
+  "name": "Glide",
+  "version": "2.0.0",
   "author": "vekhyat",
   "license": "MIT",
   "description": "Windows-style three-finger swipe between the windows on the current workspace, with live previews that follow your fingers. Optional Alt+Tab with previews.",

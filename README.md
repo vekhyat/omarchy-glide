@@ -1,4 +1,4 @@
-# Swipe Switcher
+# Glide
 
 Windows-style three-finger swipe between the windows on your current workspace, for Omarchy.
 
@@ -15,87 +15,56 @@ Only three-finger horizontal swipes are taken. Vertical three-finger swipes and 
 ## Requirements
 
 - Omarchy with the Quickshell-based Omarchy shell and Hyprland's Lua config (tested on Omarchy 4.5.0rc1, Hyprland 0.56)
-- `setpriv` (util-linux, installed on every Arch system)
 - A touchpad
-- `libinput-tools`, for `libinput debug-events`:
-
-  ```bash
-  omarchy pkg add libinput-tools
-  ```
-
-- Your user in the `input` group, so the plugin can read touchpad events. Check with `id -nG | grep -w input`. If it is missing, add it and log out and back in:
-
-  ```bash
-  sudo usermod -aG input "$USER"
-  ```
-
-  Membership in `input` lets your user's programs read all input devices, including the keyboard. Only add it if you are comfortable with that.
 
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/vekhyat/omarchy-swipe-switcher --enable
+omarchy plugin add https://github.com/vekhyat/omarchy-glide --enable
 ```
 
-Then turn off any three-finger horizontal gesture of your own in `~/.config/hypr/input.lua`, or both will react to the same swipe. Omarchy ships these lines commented out, so a stock install needs nothing. Look for lines like:
+That is the only command. **Glide Settings** opens by itself a moment later and lists anything still missing, each with a one-click fix:
 
-```lua
-hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })
-```
+- **Touchpad access.** Glide reads swipes straight from the touchpad with `libinput debug-events`. *Set up* asks for your password once, installs `libinput-tools` if it is missing, and adds a udev rule (`/etc/udev/rules.d/70-glide-touchpad.rules`) that lets the user at the seat read touchpads, the way systemd already does for joysticks. Unlike joining the `input` group, it covers no other input device (no keyboards) and needs no log out.
+- **Gesture conflict.** If one of your own Hyprland gestures in `~/.config/hypr/*.lua` also uses a three-finger horizontal swipe, both would react. *Turn it off* comments that line out (keeping a `.bak.glide` copy) and reloads Hyprland. Omarchy ships those lines commented out, so a stock install has none.
+- **Alt+Tab** (optional, in the Alt+Tab section). *Set up* adds the lines below to `~/.config/hypr/bindings.lua`, after a backup.
 
-and comment them out, then run `hyprctl reload`.
+Glide Settings is also in the app launcher, any time.
 
 ## Alt+Tab with previews (optional)
 
-The plugin registers three Hyprland global shortcuts and binds no keys on its own: `swipe-switcher:next`, `swipe-switcher:prev` and `swipe-switcher:pick`. To use them, add one of these to `~/.config/hypr/bindings.lua`.
-
-Previews only while an app is full screen, normal Omarchy Alt+Tab otherwise:
+The plugin registers three Hyprland global shortcuts and binds no keys on its own: `glide:next`, `glide:prev` and `glide:pick`. To use them, add these lines to `~/.config/hypr/bindings.lua` (*Set up* in Glide Settings adds them for you):
 
 ```lua
-local function alt_tab(forward)
-  return function()
-    local window = hl.get_active_window()
-    if window and (window.fullscreen or 0) >= 2 then
-      hl.dispatch(hl.dsp.global(forward and "swipe-switcher:next" or "swipe-switcher:prev"))
-    else
-      hl.dispatch(hl.dsp.window.cycle_next({ next = forward }))
-      hl.dispatch(hl.dsp.window.bring_to_top())
-    end
+-- Alt+Tab opens the window switcher (io.github.vekhyat.glide).
+hl.unbind("ALT + TAB")
+hl.unbind("ALT + SHIFT + TAB")
+o.bind("ALT + TAB", "Window switcher: next", hl.dsp.global("glide:next"), { repeating = true })
+o.bind("ALT + SHIFT + TAB", "Window switcher: previous", hl.dsp.global("glide:prev"), { repeating = true })
+-- Letting go of Alt (keycodes 64/108) picks.
+hl.on("input.keyboard.key", function(keycode, _, pressed)
+  if pressed == 0 and (keycode == 64 or keycode == 108) then
+    hl.dispatch(hl.dsp.global("glide:pick"))
   end
-end
-hl.unbind("ALT + TAB")
-hl.unbind("ALT + SHIFT + TAB")
-o.bind("ALT + TAB", "Next window", alt_tab(true), { repeating = true })
-o.bind("ALT + SHIFT + TAB", "Previous window", alt_tab(false), { repeating = true })
-o.bind("Alt_L", "Window switcher: pick", hl.dsp.global("swipe-switcher:pick"),
-  { release = true, transparent = true, ignore_mods = true, non_consuming = true })
+end)
 ```
 
-Previews always:
-
-```lua
-hl.unbind("ALT + TAB")
-hl.unbind("ALT + SHIFT + TAB")
-o.bind("ALT + TAB", "Next window", hl.dsp.global("swipe-switcher:next"), { repeating = true })
-o.bind("ALT + SHIFT + TAB", "Previous window", hl.dsp.global("swipe-switcher:prev"), { repeating = true })
-o.bind("Alt_L", "Window switcher: pick", hl.dsp.global("swipe-switcher:pick"),
-  { release = true, transparent = true, ignore_mods = true, non_consuming = true })
-```
+A key hook picks rather than an `Alt_L` release bind, which Hyprland drops when Alt comes up before Tab, as it often does in a quick tap. Whether previews show everywhere or only over full screen apps, the order, which workspaces, and the hold before previews appear are settings (below).
 
 Run `hyprctl reload` afterwards. Hold Alt, tap Tab to move, release Alt to switch.
 
 ## Settings
 
-Open the settings window:
+Open **Glide Settings** from the app launcher (the plugin adds that entry itself, as `~/.local/share/applications/io.github.vekhyat.glide.desktop`; delete it if you remove the plugin), or from a terminal:
 
 ```bash
-omarchy-shell shell toggle io.github.vekhyat.swipe-switcher
+omarchy-shell shell toggle io.github.vekhyat.glide
 ```
 
 To open it with a key, add a line like this to `~/.config/hypr/bindings.lua`. `SUPER + CTRL + ALT + J` is free on a stock Omarchy; check yours with `omarchy menu keybindings --print` first:
 
 ```lua
-o.bind("SUPER + CTRL + ALT + J", "Swipe Switcher settings", { panel = "io.github.vekhyat.swipe-switcher" })
+o.bind("SUPER + CTRL + ALT + J", "Glide settings", { panel = "io.github.vekhyat.glide" })
 ```
 
 Changes apply as you make them:
@@ -106,21 +75,30 @@ Changes apply as you make them:
 | Fingers | 3 | Three- or four-finger swipe |
 | Finger travel per window | 105 | Libinput units per window step (a full slide is about 400). Lower is faster. |
 | Reverse direction | off | Swipe right to move the highlight left |
-| Order | Where windows sit | Left to right on screen, or most recently used first |
+| Order | Where windows sit | Which window a swipe moves to: left to right on screen, or most recently used first |
 | Wrap around at the ends | off | Off: the highlight stops at the first and last window |
-| Preview height | 170 | Height of each preview, in pixels |
+| Preview height | 170 | Preview height of a window as tall as the screen, in pixels. Every preview uses the same scale, so smaller windows show smaller |
+| Alt+Tab: Show previews | Always | Full screen only: elsewhere Alt+Tab cycles windows as stock Omarchy does |
+| Alt+Tab: Order | Most recent first | Or left to right as the windows sit |
+| Alt+Tab: Windows from | This workspace | Or every workspace; tiles then show their workspace |
+| Alt+Tab: Previews appear after | 140 ms | How long Alt is held before previews show. A quicker tap just swaps to the last window. |
 
-The window also has a button that copies the Alt+Tab setup lines from the section above.
+The window shows whether your `bindings.lua` already has the Alt+Tab lines, and adds them for you.
 
 Settings are saved in this plugin's entry in `~/.config/omarchy/shell.json`.
 
 ## Remove
 
 ```bash
-omarchy plugin remove io.github.vekhyat.swipe-switcher
+omarchy plugin remove io.github.vekhyat.glide
 ```
 
-If you added the Alt+Tab lines, delete them from `~/.config/hypr/bindings.lua` and run `hyprctl reload` to get Omarchy's default Alt+Tab back.
+If you added the Alt+Tab lines, delete them from `~/.config/hypr/bindings.lua` and run `hyprctl reload` to get Omarchy's default Alt+Tab back. Also delete the launcher entry and, if you used *Set up* for touchpad access, the udev rule:
+
+```bash
+rm ~/.local/share/applications/io.github.vekhyat.glide.desktop
+sudo rm /etc/udev/rules.d/70-glide-touchpad.rules
+```
 
 ## How it works
 

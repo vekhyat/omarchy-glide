@@ -43,14 +43,32 @@ Item {
   // screen, such as one scrolled away on the scrolling layout, so those show
   // the frame from the last time it was on screen instead.
   property var snapshots: ({})
+  // Tiles name their workspace when Alt+Tab lists every workspace.
+  property bool showWorkspaces: false
 
   readonly property int commitDelay: 650
+  // The highlight slides between tiles and the picked tile grows a little.
+  // Off while the overlay first appears, so nothing slides in from a corner.
+  readonly property real selectedScale: 1.04
+  readonly property int moveDuration: Style.duration(90)
+  // Between steps the highlight leans toward the next tile by this share of
+  // the way, so it moves with the fingers instead of waiting for a full step.
+  readonly property real leanShare: 0.3
+  // Swipe travel toward the next step, -1 to 1, while the fingers are down.
+  readonly property real swipeProgress: root.opened && root.held && root.mode === "swipe"
+    && root.swipeLock === "horizontal"
+    ? Math.max(-1, Math.min(1, root.swipeDx / root.stepDistance)) : 0
+  property bool animate: false
+  // Alt+Tab shows the overlay only once Alt is held this long (a setting),
+  // so a quick tap swaps to the last window without a flash, as on Windows.
+  readonly property int revealDelay: root.settings.altTabDelay
+  property bool revealed: false
 
   // User settings, edited in the settings window (Settings.qml) and kept in
   // this plugin's entry in ~/.config/omarchy/shell.json. Distances are
   // libinput's unaccelerated units; a full slide across a laptop touchpad is
   // roughly 400.
-  readonly property string pluginId: "io.github.vekhyat.swipe-switcher"
+  readonly property string pluginId: "io.github.vekhyat.glide"
   readonly property var defaults: ({
     swipeEnabled: true,
     swipeFingers: 3,
@@ -58,10 +76,20 @@ Item {
     reverseSwipe: false,
     swipeOrder: "position",
     wrapSwipe: false,
-    previewHeight: 170
+    previewHeight: 170,
+    // Alt+Tab: "always", or "fullscreen" to show previews only over a full
+    // screen app and otherwise cycle windows as stock Omarchy does.
+    altTabPreviews: "always",
+    altTabOrder: "recent",
+    // "workspace" or "all" (every regular workspace).
+    altTabScope: "workspace",
+    altTabDelay: 140,
+    // Set once Glide Settings has opened by itself after install.
+    setupSeen: false
   })
   property var settings: defaults
   property bool hasEntry: false
+  property bool settingsLoaded: false
   readonly property int swipeFingers: settings.swipeFingers
   readonly property real stepDistance: settings.stepDistance
   // Travel before deciding whether the swipe is horizontal (ours) or vertical
@@ -81,22 +109,77 @@ Item {
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
   property int gap: Style.space(12)
-  property int previewHeight: Style.space(root.settings.previewHeight)
-  // Previews shrink so every window fits on screen.
-  property int tileWidth: {
-    var count = Math.max(1, root.windows.length)
-    var available = panel.width - Style.gapsOut * 4 - root.gap * (count + 1)
-    return Math.max(Style.space(110), Math.min(Style.space(280), Math.floor(available / count)))
+  // Narrowest tile, so a small window still has room for its title.
+  property int minTileWidth: Style.space(110)
+
+  // The focused screen in logical pixels, the units hyprctl gives window
+  // sizes in.
+  readonly property size screenSize: {
+    var m = Hyprland.focusedMonitor
+    if (!m || !m.width || !m.height) return Qt.size(1920, 1080)
+    var scale = m.scale || 1
+    var rotated = m.lastIpcObject && m.lastIpcObject.transform % 2 === 1
+    return rotated ? Qt.size(m.height / scale, m.width / scale) : Qt.size(m.width / scale, m.height / scale)
+  }
+
+  // One scale for every preview, so each shows its window at its real size
+  // next to the others: a window as tall as the screen is previewHeight
+  // tall, a half-height one half that. The whole row shrinks together when
+  // it would not fit across the screen.
+  readonly property real previewScale: {
+    var scale = Style.space(root.settings.previewHeight) / root.screenSize.height
+    var n = root.windows.length
+    if (n === 0) return scale
+    var available = root.screenSize.width - Style.gapsOut * 4 - root.gap * (n + 1)
+    // Tiles held at minTileWidth do not shrink, so settle in a few rounds.
+    for (var round = 0; round < 4; round++) {
+      var fixed = 0, scaled = 0
+      for (var i = 0; i < n; i++) {
+        var w = root.windows[i].width * scale + root.gap
+        if (w <= root.minTileWidth) fixed += root.minTileWidth
+        else scaled += w
+      }
+      if (fixed + scaled <= available || scaled === 0) break
+      scale *= Math.max(0.05, (available - fixed) / scaled)
+    }
+    return scale
+  }
+
+  function previewSize(win) {
+    return Qt.size(Math.max(1, Math.round(win.width * root.previewScale)),
+                   Math.max(1, Math.round(win.height * root.previewScale)))
+  }
+
+  // Runs a change that moves the highlight, then lets it slide on from where
+  // it was on screen, lean included, instead of from the old tile.
+  function moveHighlight(change) {
+    var before = root.animate ? highlight.x : NaN
+    change()
+    if (!isNaN(before)) highlight.settleFrom(before)
   }
 
   function step(delta) {
     if (root.opened) {
-      root.select(root.selectedIndex + delta)
+      root.moveHighlight(function() { root.select(root.selectedIndex + delta) })
       if (!root.held) commitTimer.restart()
       return
     }
     root.pendingSteps += delta
-    if (!clientsProc.running) clientsProc.running = true
+    root.queryClients()
+  }
+
+  // Asks Hyprland for its windows over its request socket, which answers in
+  // well under a millisecond; hyprctl takes about 5 ms to start. Any socket
+  // trouble falls back to hyprctl.
+  property bool loading: false
+  property string socketReply: ""
+
+  function queryClients() {
+    if (root.loading) return
+    root.loading = true
+    root.socketReply = ""
+    if (clientsSocket.path !== "") clientsSocket.connected = true
+    else clientsProc.running = true
   }
 
   function hold(mode) {
@@ -108,12 +191,12 @@ Item {
 
   function release() {
     root.held = false
-    if (clientsProc.running) root.pendingRelease = true
+    if (root.loading) root.pendingRelease = true
     else if (root.opened) root.commit()
   }
 
   function keyStep(delta) {
-    if (!root.opened && !clientsProc.running) root.hold("keys")
+    if (!root.opened && !root.loading) root.hold("keys")
     root.step(delta)
   }
 
@@ -132,7 +215,7 @@ Item {
   // switches. Hyprland's own client list reorders whenever a window is raised.
   function orderWindows(clients) {
     return clients.slice().sort(function(a, b) {
-      return (a.at[0] - b.at[0]) || (a.at[1] - b.at[1]) || (a.address < b.address ? -1 : 1)
+      return (a.workspace.id - b.workspace.id) || (a.at[0] - b.at[0]) || (a.at[1] - b.at[1]) || (a.address < b.address ? -1 : 1)
     })
   }
 
@@ -150,27 +233,55 @@ Item {
     return Quickshell.iconPath(entry && entry.icon ? entry.icon : appId, true)
   }
 
-  function load(text) {
-    var steps = root.pendingSteps
-    var released = root.pendingRelease
-    root.pendingSteps = 0
-    root.pendingRelease = false
+  function load(text, fromSocket) {
     var clients
     try {
       clients = JSON.parse(text)
     } catch (e) {
-      return
+      if (fromSocket) {
+        clientsProc.running = true
+        return
+      }
+      clients = []
     }
+    root.loading = false
+    var steps = root.pendingSteps
+    var released = root.pendingRelease
+    root.pendingSteps = 0
+    root.pendingRelease = false
+    var keys = root.mode === "keys"
+
+    // Alt+Tab set to previews over full screen apps only: anywhere else it
+    // cycles focus in layout order, as stock Omarchy's Alt+Tab does.
+    if (keys && root.settings.altTabPreviews === "fullscreen" && steps !== 0) {
+      var focused = null
+      for (var f = 0; f < clients.length; f++) {
+        if (!focused || clients[f].focusHistoryID < focused.focusHistoryID) focused = clients[f]
+      }
+      if (!focused || (focused.fullscreen || 0) < 2) {
+        root.held = false
+        for (var n = 0; n < Math.abs(steps); n++)
+          Hyprland.dispatch("hl.dsp.window.cycle_next({ next = " + (steps > 0) + " })")
+        Hyprland.dispatch("hl.dsp.window.bring_to_top()")
+        return
+      }
+    }
+
+    // Alt+Tab can take every regular workspace (special ones have ids below 1).
+    var everywhere = keys && root.settings.altTabScope === "all"
     var workspace = Hyprland.focusedWorkspace
     var workspaceId = workspace ? workspace.id : null
     var here = clients.filter(function(c) {
-      return c.mapped && !c.hidden && c.workspace && c.workspace.id === workspaceId
+      return c.mapped && !c.hidden && c.workspace
+        && (everywhere ? c.workspace.id > 0 : c.workspace.id === workspaceId)
     })
     if (here.length < 2 || steps === 0) return
     root.forgetClosed(clients)
+    root.showWorkspaces = everywhere
 
     // Start from the focused window, whatever order the list is in.
-    var ordered = root.mode === "keys" || root.settings.swipeOrder === "recent"
+    var order = keys ? root.settings.altTabOrder : root.settings.swipeOrder
+    var ordered = order === "recent"
       ? here.slice().sort(function(a, b) { return a.focusHistoryID - b.focusHistoryID })
       : root.orderWindows(here)
     var active = 0
@@ -183,11 +294,16 @@ Item {
         address: String(c.address),
         title: String(c.title || c.class || ""),
         appId: String(c.class || ""),
+        workspace: String(c.workspace.name || c.workspace.id),
+        width: c.size && c.size[0] > 0 ? c.size[0] : root.screenSize.width,
+        height: c.size && c.size[1] > 0 ? c.size[1] : root.screenSize.height,
         toplevel: root.toplevelFor(c.address)
       }
     })
     root.select(active + steps)
     root.opened = true
+    if (root.mode === "keys" && root.held && !released && root.revealDelay > 0) revealTimer.restart()
+    else root.revealed = true
     if (released) root.commit()
     else if (!root.held) commitTimer.restart()
   }
@@ -247,8 +363,10 @@ Item {
     // Fingers moving right (positive dx) select the window to the right.
     var steps = Math.trunc(root.swipeDx / root.stepDistance)
     if (steps !== 0) {
-      root.swipeDx -= steps * root.stepDistance
-      root.step(steps)
+      root.moveHighlight(function() {
+        root.swipeDx -= steps * root.stepDistance
+        root.step(steps)
+      })
     }
   }
 
@@ -275,7 +393,12 @@ Item {
     next.stepDistance = Math.max(30, Math.min(300, next.stepDistance))
     next.previewHeight = Math.max(80, Math.min(360, next.previewHeight))
     if (next.swipeOrder !== "recent") next.swipeOrder = "position"
+    if (next.altTabPreviews !== "fullscreen") next.altTabPreviews = "always"
+    if (next.altTabOrder !== "position") next.altTabOrder = "recent"
+    if (next.altTabScope !== "all") next.altTabScope = "workspace"
+    next.altTabDelay = Math.max(0, Math.min(500, Math.round(next.altTabDelay)))
     if (JSON.stringify(next) !== JSON.stringify(root.settings)) root.settings = next
+    root.settingsLoaded = true
   }
 
   // Applies at once; writes shell.json once the user stops changing things.
@@ -288,7 +411,9 @@ Item {
   }
 
   function resetSettings() {
-    root.settings = Object.assign({}, root.defaults)
+    var next = Object.assign({}, root.defaults)
+    next.setupSeen = root.settings.setupSeen
+    root.settings = next
     saveTimer.restart()
   }
 
@@ -303,7 +428,10 @@ Item {
   }
 
   function cancel() {
+    root.animate = false
     commitTimer.stop()
+    revealTimer.stop()
+    root.revealed = false
     root.held = false
     root.opened = false
     root.windows = []
@@ -316,6 +444,30 @@ Item {
     onLoaded: root.readSettings(text())
   }
 
+  // A "Glide Settings" entry in the app launcher, written by the plugin
+  // itself so installing the plugin is enough. Rewritten only when missing
+  // or out of date; removing the plugin leaves it behind (delete the file).
+  readonly property string launcherEntry:
+    "[Desktop Entry]\n" +
+    "Type=Application\n" +
+    "Name=Glide Settings\n" +
+    "Comment=Touchpad swipe window switcher: fingers, speed, order, previews\n" +
+    "Exec=omarchy-shell shell toggle " + root.pluginId + "\n" +
+    "Icon=preferences-desktop-touchpad\n" +
+    "Terminal=false\n" +
+    "Categories=Settings;\n" +
+    "Keywords=swipe;touchpad;gesture;window;switcher;alt-tab;previews;\n"
+
+  FileView {
+    id: launcherFile
+    path: (Quickshell.env("XDG_DATA_HOME") || Quickshell.env("HOME") + "/.local/share")
+      + "/applications/" + root.pluginId + ".desktop"
+    printErrors: false
+    onLoaded: if (text() !== root.launcherEntry) setText(root.launcherEntry)
+    onLoadFailed: function(error) { setText(root.launcherEntry) }
+    onSaveFailed: function(error) { console.warn("glide: could not write the launcher entry " + path) }
+  }
+
   Timer {
     id: saveTimer
     interval: 400
@@ -324,8 +476,14 @@ Item {
         && root.shell.updateEntryInline(root.pluginId, root.settings)
       // false also means nothing changed, so only a missing entry is a failure.
       if (!saved && !root.hasEntry)
-        console.warn("swipe-switcher: settings not saved: no plugins[] entry for " + root.pluginId + " in shell.json")
+        console.warn("glide: settings not saved: no plugins[] entry for " + root.pluginId + " in shell.json")
     }
+  }
+
+  Timer {
+    id: revealTimer
+    interval: root.revealDelay
+    onTriggered: if (root.opened) root.revealed = true
   }
 
   Timer {
@@ -334,12 +492,38 @@ Item {
     onTriggered: root.commit()
   }
 
+  Socket {
+    id: clientsSocket
+    readonly property string signature: Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") || ""
+    path: signature ? Quickshell.env("XDG_RUNTIME_DIR") + "/hypr/" + signature + "/.socket.sock" : ""
+    parser: SplitParser {
+      splitMarker: ""
+      onRead: function(data) { root.socketReply += data }
+    }
+    // Hyprland closes the connection once it has answered.
+    onConnectedChanged: {
+      if (connected) {
+        write("j/clients")
+        flush()
+      } else if (root.loading && !clientsProc.running) {
+        var reply = root.socketReply
+        root.socketReply = ""
+        root.load(reply, true)
+      }
+    }
+    // Hyprland hanging up after its answer reports PeerClosedError (1) just
+    // before the disconnect; that one is the normal end, not a failure.
+    onError: function(error) {
+      if (error !== 1 && root.loading && !clientsProc.running) clientsProc.running = true
+    }
+  }
+
   Process {
     id: clientsProc
     command: ["hyprctl", "clients", "-j"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.load(text)
+      onStreamFinished: root.load(text, false)
     }
   }
 
@@ -394,7 +578,7 @@ Item {
     }
     stderr: SplitParser {
       onRead: function(line) {
-        console.warn("swipe-switcher: touchpad reader: " + line)
+        console.warn("glide: touchpad reader: " + line)
         if (/no touchpad found/.test(line)) root.readerStatus = "no-touchpad"
         else if (/permission denied|failed to open/i.test(line)) root.readerStatus = "no-access"
         else if (/not found|No such file/i.test(line)) root.readerStatus = "no-libinput"
@@ -419,8 +603,171 @@ Item {
       if (root.quickFailures < root.maxQuickFailures) touchpadRetry.start()
       else {
         if (root.readerStatus === "starting") root.readerStatus = "gave-up"
-        console.warn("swipe-switcher: touchpad reader keeps failing; giving up until the shell restarts")
+        console.warn("glide: touchpad reader keeps failing; giving up until the shell restarts")
       }
+    }
+  }
+
+  // ---- Setup: what a fresh install still needs, and one-click fixes ----
+
+  // Three-finger horizontal gestures of the user's own in ~/.config/hypr,
+  // which would react to the same swipe: [{ file, line, text }].
+  property var conflicts: []
+  // "", "access", "gesture" or "alttab" while that fix runs.
+  property string fixing: ""
+  // Why the last fix failed, for the settings window; "" when it worked.
+  property string fixError: ""
+  readonly property bool needsAccess: root.settings.swipeEnabled
+    && (root.readerStatus === "no-access" || root.readerStatus === "no-libinput" || root.readerStatus === "gave-up")
+  readonly property bool setupNeeded: root.needsAccess || root.conflicts.length > 0
+
+  // The Alt+Tab lines for ~/.config/hypr/bindings.lua. Every Alt+Tab goes to
+  // the switcher, which applies the Alt+Tab settings; letting go of either
+  // Alt key picks.
+  readonly property string altTabSnippet:
+    "-- Alt+Tab opens the window switcher (io.github.vekhyat.glide).\n" +
+    "hl.unbind(\"ALT + TAB\")\n" +
+    "hl.unbind(\"ALT + SHIFT + TAB\")\n" +
+    "o.bind(\"ALT + TAB\", \"Window switcher: next\", hl.dsp.global(\"glide:next\"), { repeating = true })\n" +
+    "o.bind(\"ALT + SHIFT + TAB\", \"Window switcher: previous\", hl.dsp.global(\"glide:prev\"), { repeating = true })\n" +
+    "-- Letting go of Alt (keycodes 64/108) picks.\n" +
+    "hl.on(\"input.keyboard.key\", function(keycode, _, pressed)\n" +
+    "  if pressed == 0 and (keycode == 64 or keycode == 108) then\n" +
+    "    hl.dispatch(hl.dsp.global(\"glide:pick\"))\n" +
+    "  end\n" +
+    "end)\n"
+
+  // Run as root, after one password prompt: libinput-tools if it is
+  // missing, and a udev rule that lets the user at the seat read touchpads,
+  // and no other input device (unlike the `input` group, which includes
+  // keyboards). Applies at once, without logging out.
+  readonly property string accessScript:
+    "set -e; " +
+    "pacman -Q libinput-tools >/dev/null 2>&1 || pacman -S --needed --noconfirm libinput-tools; " +
+    "printf '%s\\n' " +
+    "'# Glide (io.github.vekhyat.glide): lets the user at the seat read touchpads, and no other input device.' " +
+    "'SUBSYSTEM==\"input\", KERNEL==\"event*\", ENV{ID_INPUT_TOUCHPAD}==\"1\", TAG+=\"uaccess\"' " +
+    "> /etc/udev/rules.d/70-glide-touchpad.rules; " +
+    "udevadm control --reload; " +
+    "udevadm trigger --action=change --subsystem-match=input; " +
+    "udevadm settle"
+
+  function refreshSetup() {
+    if (!conflictScan.running) conflictScan.running = true
+  }
+
+  function fixAccess() {
+    if (root.fixing !== "") return
+    root.fixing = "access"
+    root.fixError = ""
+    fixProc.command = ["bash", "-c",
+      "cmd=(/bin/sh -c \"$1\"); " +
+      "omarchy-shell -q omarchy.polkit expect \"${cmd[*]}\" \"Glide needs to read your touchpad\"; " +
+      "pkexec \"${cmd[@]}\"",
+      "glide-setup", root.accessScript]
+    fixProc.running = true
+  }
+
+  // Comments out each conflicting line, keeping a backup of the file once.
+  function fixConflicts() {
+    if (root.fixing !== "" || root.conflicts.length === 0) return
+    var args = []
+    for (var i = 0; i < root.conflicts.length; i++) {
+      var c = root.conflicts[i]
+      if (!/^\d+$/.test(String(c.line))) continue
+      args.push(c.file, String(c.line))
+    }
+    if (args.length === 0) return
+    root.fixing = "gesture"
+    root.fixError = ""
+    fixProc.command = ["bash", "-c",
+      "set -e; " +
+      "while [ $# -gt 1 ]; do " +
+      "  cp -n \"$1\" \"$1.bak.glide\"; " +
+      "  sed -i \"$2s/^/-- Off for Glide (io.github.vekhyat.glide): /\" \"$1\"; " +
+      "  shift 2; " +
+      "done; " +
+      "hyprctl reload >/dev/null",
+      "glide-setup"].concat(args)
+    fixProc.running = true
+  }
+
+  // Appends the Alt+Tab lines to bindings.lua, after a backup.
+  function setUpAltTab() {
+    if (root.fixing !== "") return
+    root.fixing = "alttab"
+    root.fixError = ""
+    fixProc.command = ["bash", "-c",
+      "set -e; " +
+      "f=\"$HOME/.config/hypr/bindings.lua\"; " +
+      "cp \"$f\" \"$f.bak.glide.$(date +%s)\"; " +
+      "printf '\\n%s' \"$1\" >> \"$f\"; " +
+      "hyprctl reload >/dev/null",
+      "glide-setup", root.altTabSnippet]
+    fixProc.running = true
+  }
+
+  function restartReader() {
+    touchpadRetry.stop()
+    root.quickFailures = 0
+    root.readerStatus = "starting"
+    if (touchpadProc.running) {
+      root.stoppingReader = true
+      touchpadProc.running = false
+    } else if (root.settings.swipeEnabled) {
+      touchpadProc.running = true
+    }
+  }
+
+  Process {
+    id: fixProc
+    stderr: StdioCollector { id: fixErrors; waitForEnd: true }
+    onExited: function(code) {
+      var what = root.fixing
+      root.fixing = ""
+      // 126/127 from pkexec: the password prompt was dismissed.
+      if (code !== 0) root.fixError = (code === 126 || code === 127) ? "cancelled" : "failed"
+      if (code !== 0 && fixErrors.text) console.warn("glide: setup (" + what + "): " + fixErrors.text.trim())
+      if (what === "access" && code === 0) root.restartReader()
+      root.refreshSetup()
+    }
+  }
+
+  Process {
+    id: conflictScan
+    command: ["bash", "-c",
+      "grep -n -H -E '^[[:space:]]*hl\\.gesture\\(.*\\)[[:space:]]*$' \"$HOME\"/.config/hypr/*.lua 2>/dev/null " +
+      "| grep -E \"fingers[[:space:]]*=[[:space:]]*$1([^0-9]|$)\" " +
+      "| grep -E '\"(horizontal|left|right)\"' || true",
+      "glide-scan", String(root.swipeFingers)]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var found = []
+        var lines = text.split("\n")
+        for (var i = 0; i < lines.length; i++) {
+          var m = /^(.+?):(\d+):(.*)$/.exec(lines[i])
+          if (m) found.push({ file: m[1], line: parseInt(m[2]), text: m[3].trim() })
+        }
+        root.conflicts = found
+      }
+    }
+  }
+
+  onSwipeFingersChanged: root.refreshSetup()
+  Component.onCompleted: root.refreshSetup()
+
+  // Right after install, open Glide Settings once, so setup is one click
+  // instead of reading the README.
+  Timer {
+    id: firstRun
+    interval: 2500
+    running: true
+    onTriggered: {
+      if (!root.settingsLoaded || root.settings.setupSeen || !root.shell) return
+      root.setSetting("setupSeen", true)
+      if (typeof root.shell.summon === "function") root.shell.summon(root.pluginId, "")
+      else root.shell.toggle(root.pluginId, "")
     }
   }
 
@@ -431,7 +778,7 @@ Item {
   }
 
   ShellIpc {
-    target: "io.github.vekhyat.swipe-switcher"
+    target: "io.github.vekhyat.glide"
 
     function next(): void { root.step(1) }
     function prev(): void { root.step(-1) }
@@ -439,24 +786,27 @@ Item {
   }
 
   GlobalShortcut {
-    appid: "swipe-switcher"
+    appid: "glide"
     name: "next"
     description: "Window switcher: next window"
     onPressed: root.keyStep(1)
   }
 
   GlobalShortcut {
-    appid: "swipe-switcher"
+    appid: "glide"
     name: "prev"
     description: "Window switcher: previous window"
     onPressed: root.keyStep(-1)
   }
 
   GlobalShortcut {
-    appid: "swipe-switcher"
+    appid: "glide"
     name: "pick"
     description: "Window switcher: pick the highlighted window (Alt released)"
+    // A release bind reaches us as a "released" event; hyprctl dispatch and
+    // press binds as "pressed". Either one picks.
     onPressed: if (root.held && root.mode === "keys") root.release()
+    onReleased: if (root.held && root.mode === "keys") root.release()
   }
 
   component PlainText: Text {
@@ -468,8 +818,20 @@ Item {
 
   OverlayWindow {
     id: panel
-    shown: root.opened
-    WlrLayershell.namespace: "swipe-switcher"
+    shown: root.opened && root.revealed
+    WlrLayershell.namespace: "glide"
+
+    onContentRevealedChanged: {
+      if (!contentRevealed) return
+      enter.restart()
+      Qt.callLater(function() { if (root.opened) root.animate = true })
+    }
+
+    ParallelAnimation {
+      id: enter
+      NumberAnimation { target: card; property: "opacity"; from: 0; to: 1; duration: Style.duration(140); easing.type: Easing.OutCubic }
+      NumberAnimation { target: card; property: "scale"; from: 0.96; to: 1; duration: Style.duration(180); easing.type: Easing.OutCubic }
+    }
 
     MouseArea {
       anchors.fill: parent
@@ -506,12 +868,64 @@ Item {
         }
       }
 
+      // One highlight behind the tiles, following the picked one.
+      Rectangle {
+        id: highlight
+        readonly property Item target: {
+          root.windows
+          tileRepeater.count
+          return tileRepeater.itemAt(root.selectedIndex)
+        }
+        readonly property real grow: root.selectedScale - 1
+        // Where the picked tile is. The lean follows the fingers directly;
+        // carry is the distance still to slide after a step, eased to 0.
+        readonly property real baseX: target ? tiles.x + target.x - target.width * grow / 2 : 0
+        property real carry: 0
+
+        function settleFrom(before) {
+          settle.stop()
+          carry = before - baseX - lean
+          settle.restart()
+        }
+
+        NumberAnimation {
+          id: settle
+          target: highlight
+          property: "carry"
+          to: 0
+          duration: root.moveDuration
+          easing.type: Easing.OutCubic
+        }
+        readonly property bool hasNeighbour: {
+          var next = root.selectedIndex + (root.swipeProgress > 0 ? 1 : -1)
+          return root.settings.wrapSwipe || (next >= 0 && next < root.windows.length)
+        }
+        readonly property real lean: target
+          ? root.swipeProgress * root.leanShare * (target.width + root.gap) * (hasNeighbour ? 1 : 0.25)
+            * (Commons.I18n.rightToLeft ? -1 : 1)
+          : 0
+        visible: target !== null
+        x: baseX + lean + carry
+        y: target ? tiles.y + target.y - target.height * grow / 2 : 0
+        width: target ? target.width * root.selectedScale : 0
+        height: target ? target.height * root.selectedScale : 0
+        radius: root.cornerRadius
+        color: root.selectedBackground
+        border.width: Math.max(2, Style.space(2))
+        border.color: root.accent
+
+        Behavior on y { enabled: root.animate; NumberAnimation { duration: root.moveDuration; easing.type: Easing.OutCubic } }
+        Behavior on width { enabled: root.animate; NumberAnimation { duration: root.moveDuration; easing.type: Easing.OutCubic } }
+        Behavior on height { enabled: root.animate; NumberAnimation { duration: root.moveDuration; easing.type: Easing.OutCubic } }
+      }
+
       Row {
         id: tiles
         anchors.centerIn: parent
         spacing: root.gap
 
         Repeater {
+          id: tileRepeater
           model: root.windows
 
           Rectangle {
@@ -519,13 +933,15 @@ Item {
             required property var modelData
             required property int index
             readonly property bool selected: index === root.selectedIndex
+            readonly property size preview: root.previewSize(modelData)
 
-            width: root.tileWidth
-            height: header.height + root.previewHeight + root.gap * 1.5
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(root.minTileWidth, preview.width + root.gap)
+            height: header.height + preview.height + root.gap * 1.5
             radius: root.cornerRadius
-            color: selected ? root.selectedBackground : "transparent"
-            border.width: selected ? Math.max(2, Style.space(2)) : 0
-            border.color: root.accent
+            color: "transparent"
+            scale: selected ? root.selectedScale : 1
+            Behavior on scale { enabled: root.animate; NumberAnimation { duration: root.moveDuration; easing.type: Easing.OutCubic } }
 
             Row {
               id: header
@@ -543,27 +959,46 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
               }
 
+              Rectangle {
+                id: wsBadge
+                visible: root.showWorkspaces
+                anchors.verticalCenter: parent.verticalCenter
+                width: visible ? wsLabel.implicitWidth + Style.space(10) : 0
+                height: wsLabel.implicitHeight + Style.space(4)
+                radius: Math.min(height / 2, root.cornerRadius)
+                color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
+                PlainText {
+                  id: wsLabel
+                  anchors.centerIn: parent
+                  text: tile.modelData.workspace
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
               PlainText {
-                width: header.width - icon.width - header.spacing
+                width: header.width - icon.width - header.spacing * (wsBadge.visible ? 2 : 1) - wsBadge.width
                 text: tile.modelData.title
                 font.pixelSize: Style.font.body
                 anchors.verticalCenter: parent.verticalCenter
               }
             }
 
-            // Sized by constraintSize, so the window keeps its aspect ratio.
+            // The window's own shape, at the shared scale.
             Item {
               id: previewBox
-              x: root.gap / 2
+              x: (parent.width - width) / 2
               y: header.y + header.height + root.gap / 2
-              width: parent.width - root.gap
-              height: root.previewHeight
+              width: tile.preview.width
+              height: tile.preview.height
 
               ScreencopyView {
                 id: shot
                 anchors.centerIn: parent
                 captureSource: tile.modelData.toplevel
-                live: true
+                // Only the picked preview follows its window; the others keep
+                // the frame captured when the switcher opened, so the copy
+                // work stays the same however many windows are open.
+                live: tile.selected
                 constraintSize: Qt.size(previewBox.width, previewBox.height)
                 // Wait a moment so the cached frame is a painted one.
                 onHasContentChanged: if (hasContent) rememberTimer.start()
@@ -580,8 +1015,8 @@ Item {
                 readonly property var snapshot: root.snapshots[tile.modelData.address]
                 visible: !shot.hasContent
                 anchors.centerIn: parent
-                width: snapshot ? parent.width : parent.height / 2
-                height: snapshot ? parent.height : parent.height / 2
+                width: snapshot ? parent.width : Math.min(parent.width, parent.height) / 2
+                height: snapshot ? parent.height : Math.min(parent.width, parent.height) / 2
                 fillMode: Image.PreserveAspectFit
                 sourceSize: snapshot ? undefined : Qt.size(width * 2, height * 2)
                 source: snapshot ? snapshot.url : root.iconFor(tile.modelData.appId)
