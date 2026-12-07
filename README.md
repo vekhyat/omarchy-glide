@@ -27,13 +27,13 @@ That is the only command. **Glide Settings** opens by itself a moment later and 
 
 - **Touchpad access.** Glide reads swipes straight from the touchpad with `libinput debug-events`. *Set up* asks for your password once, installs `libinput-tools` if it is missing, and adds a udev rule (`/etc/udev/rules.d/70-glide-touchpad.rules`) that lets the user at the seat read touchpads, the way systemd already does for joysticks. Unlike joining the `input` group, it covers no other input device (no keyboards) and needs no log out.
 - **Gesture conflict.** If one of your own Hyprland gestures in `~/.config/hypr/*.lua` also uses a three-finger horizontal swipe, both would react. *Turn it off* comments that line out (keeping a `.bak.glide` copy) and reloads Hyprland. Omarchy ships those lines commented out, so a stock install has none.
-- **Alt+Tab** (optional, in the Alt+Tab section). *Set up* adds the lines below to `~/.config/hypr/bindings.lua`, after a backup.
+- **Alt+Tab** (optional, in the Alt+Tab section). Turning on *Use Glide for Alt+Tab* adds the lines below to `~/.config/hypr/bindings.lua`, after a backup; turning it off takes them out again and Alt+Tab is Omarchy's own.
 
 Glide Settings is also in the app launcher, any time.
 
 ## Alt+Tab with previews (optional)
 
-The plugin registers three Hyprland global shortcuts and binds no keys on its own: `glide:next`, `glide:prev` and `glide:pick`. To use them, add these lines to `~/.config/hypr/bindings.lua` (*Set up* in Glide Settings adds them for you):
+The plugin registers three Hyprland global shortcuts and binds no keys on its own: `glide:next`, `glide:prev` and `glide:pick`. To use them, add these lines to `~/.config/hypr/bindings.lua` (*Use Glide for Alt+Tab* in Glide Settings adds them for you):
 
 ```lua
 -- Alt+Tab opens the window switcher (io.github.vekhyat.glide).
@@ -75,15 +75,15 @@ Changes apply as you make them:
 | Fingers | 3 | Three- or four-finger swipe |
 | Finger travel per window | 105 | Libinput units per window step (a full slide is about 400). Lower is faster. |
 | Reverse direction | off | Swipe right to move the highlight left |
-| Order | Where windows sit | Which window a swipe moves to: left to right on screen, or most recently used first |
+| Order | On screen | Which window a swipe moves to: left to right on screen, most recently used first, or both (previews in screen order, steps most recent first) |
 | Wrap around at the ends | off | Off: the highlight stops at the first and last window |
 | Preview height | 170 | Preview height of a window as tall as the screen, in pixels. Every preview uses the same scale, so smaller windows show smaller |
 | Alt+Tab: Show previews | Always | Full screen only: elsewhere Alt+Tab cycles windows as stock Omarchy does |
-| Alt+Tab: Order | Most recent first | Or left to right as the windows sit |
+| Alt+Tab: Order | Recent | Or left to right as the windows sit, or both (previews in screen order, steps most recent first) |
 | Alt+Tab: Windows from | This workspace | Or every workspace; tiles then show their workspace |
 | Alt+Tab: Previews appear after | 140 ms | How long Alt is held before previews show. A quicker tap just swaps to the last window. |
 
-The window shows whether your `bindings.lua` already has the Alt+Tab lines, and adds them for you.
+The *Use Glide for Alt+Tab* switch shows whether your `bindings.lua` has the Alt+Tab lines, and adds or removes them for you.
 
 Settings are saved in this plugin's entry in `~/.config/omarchy/shell.json`.
 
@@ -93,7 +93,7 @@ Settings are saved in this plugin's entry in `~/.config/omarchy/shell.json`.
 omarchy plugin remove io.github.vekhyat.glide
 ```
 
-If you added the Alt+Tab lines, delete them from `~/.config/hypr/bindings.lua` and run `hyprctl reload` to get Omarchy's default Alt+Tab back. Also delete the launcher entry and, if you used *Set up* for touchpad access, the udev rule:
+First turn off *Use Glide for Alt+Tab* in Glide Settings, or delete the Alt+Tab lines from `~/.config/hypr/bindings.lua` and run `hyprctl reload`, to get Omarchy's default Alt+Tab back. Also delete the launcher entry and, if you used *Set up* for touchpad access, the udev rule:
 
 ```bash
 rm ~/.local/share/applications/io.github.vekhyat.glide.desktop

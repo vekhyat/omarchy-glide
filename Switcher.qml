@@ -29,6 +29,11 @@ Item {
   property bool opened: false
   property var windows: []
   property int selectedIndex: 0
+  // Indexes into windows in the order steps visit them, and where in that
+  // order the selection is. The same as the tile order, except for the
+  // "mixed" order: tiles as the windows sit, steps most recent first.
+  property var cycle: []
+  property int cyclePos: 0
   // Swipes that arrive while the window list is still loading.
   property int pendingSteps: 0
   // Fingers are on the touchpad: wait for release instead of the timer.
@@ -160,7 +165,7 @@ Item {
 
   function step(delta) {
     if (root.opened) {
-      root.moveHighlight(function() { root.select(root.selectedIndex + delta) })
+      root.moveHighlight(function() { root.select(root.cyclePos + delta) })
       if (!root.held) commitTimer.restart()
       return
     }
@@ -203,11 +208,20 @@ Item {
   // A swipe stops at the ends instead of wrapping unless the user turned
   // wrapping on, so swiping right never lands on a window to the left.
   // Alt+Tab wraps.
-  function select(index) {
-    var n = root.windows.length
+  function select(pos) {
+    var n = root.cycle.length
     if (n === 0) return
-    if (root.mode === "keys" || root.settings.wrapSwipe) root.selectedIndex = ((index % n) + n) % n
-    else root.selectedIndex = Math.max(0, Math.min(n - 1, index))
+    if (root.mode === "keys" || root.settings.wrapSwipe) root.cyclePos = ((pos % n) + n) % n
+    else root.cyclePos = Math.max(0, Math.min(n - 1, pos))
+    root.selectedIndex = root.cycle[root.cyclePos]
+  }
+
+  // The window one step away in the given direction, or -1 at an end.
+  function neighbourIndex(direction) {
+    var n = root.cycle.length
+    var pos = root.cyclePos + direction
+    if (root.mode === "keys" || root.settings.wrapSwipe) pos = ((pos % n) + n) % n
+    return pos >= 0 && pos < n ? root.cycle[pos] : -1
   }
 
   // Left to right as the windows sit on screen (top to bottom on ties), so
@@ -279,15 +293,22 @@ Item {
     root.forgetClosed(clients)
     root.showWorkspaces = everywhere
 
-    // Start from the focused window, whatever order the list is in.
+    // Tiles most recent first, or as the windows sit. "mixed" keeps the
+    // tiles as the windows sit but steps through them most recent first.
     var order = keys ? root.settings.altTabOrder : root.settings.swipeOrder
     var ordered = order === "recent"
       ? here.slice().sort(function(a, b) { return a.focusHistoryID - b.focusHistoryID })
       : root.orderWindows(here)
-    var active = 0
-    for (var i = 1; i < ordered.length; i++) {
-      if (ordered[i].focusHistoryID < ordered[active].focusHistoryID) active = i
+    var cycle = ordered.map(function(c, i) { return i })
+    if (order === "mixed") {
+      cycle.sort(function(a, b) { return ordered[a].focusHistoryID - ordered[b].focusHistoryID })
     }
+    // Start from the focused window, whatever order the list is in.
+    var active = 0
+    for (var i = 1; i < cycle.length; i++) {
+      if (ordered[cycle[i]].focusHistoryID < ordered[cycle[active]].focusHistoryID) active = i
+    }
+    root.cycle = cycle
 
     root.windows = ordered.map(function(c) {
       return {
@@ -392,9 +413,9 @@ Item {
     next.swipeFingers = next.swipeFingers === 4 ? 4 : 3
     next.stepDistance = Math.max(30, Math.min(300, next.stepDistance))
     next.previewHeight = Math.max(80, Math.min(360, next.previewHeight))
-    if (next.swipeOrder !== "recent") next.swipeOrder = "position"
+    if (next.swipeOrder !== "recent" && next.swipeOrder !== "mixed") next.swipeOrder = "position"
     if (next.altTabPreviews !== "fullscreen") next.altTabPreviews = "always"
-    if (next.altTabOrder !== "position") next.altTabOrder = "recent"
+    if (next.altTabOrder !== "position" && next.altTabOrder !== "mixed") next.altTabOrder = "recent"
     if (next.altTabScope !== "all") next.altTabScope = "workspace"
     next.altTabDelay = Math.max(0, Math.min(500, Math.round(next.altTabDelay)))
     if (JSON.stringify(next) !== JSON.stringify(root.settings)) root.settings = next
@@ -435,6 +456,7 @@ Item {
     root.held = false
     root.opened = false
     root.windows = []
+    root.cycle = []
   }
 
   FileView {
@@ -617,6 +639,8 @@ Item {
   property string fixing: ""
   // Why the last fix failed, for the settings window; "" when it worked.
   property string fixError: ""
+  // Which fix that was.
+  property string fixErrorWhat: ""
   readonly property bool needsAccess: root.settings.swipeEnabled
     && (root.readerStatus === "no-access" || root.readerStatus === "no-libinput" || root.readerStatus === "gave-up")
   readonly property bool setupNeeded: root.needsAccess || root.conflicts.length > 0
@@ -692,6 +716,26 @@ Item {
     fixProc.running = true
   }
 
+  // Whether the user's Hyprland bindings send Alt+Tab here.
+  readonly property string bindingsPath: Quickshell.env("HOME") + "/.config/hypr/bindings.lua"
+  property bool altTabBound: false
+  property string bindingsText: ""
+  FileView {
+    id: bindingsFile
+    path: root.bindingsPath
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      root.bindingsText = text()
+      root.altTabBound = root.bindingsText.indexOf("glide:next") >= 0
+    }
+    onLoadFailed: function(error) {
+      root.bindingsText = ""
+      root.altTabBound = false
+    }
+  }
+
   // Appends the Alt+Tab lines to bindings.lua, after a backup.
   function setUpAltTab() {
     if (root.fixing !== "") return
@@ -704,6 +748,67 @@ Item {
       "printf '\\n%s' \"$1\" >> \"$f\"; " +
       "hyprctl reload >/dev/null",
       "glide-setup", root.altTabSnippet]
+    fixProc.running = true
+  }
+
+  // bindings.lua without the Alt+Tab lines, or null when they cannot be told
+  // apart from the user's own lines. The lines: the glide:next/prev binds,
+  // the Alt key hook that sends glide:pick, the ALT + TAB unbinds and the
+  // comments around them.
+  function withoutAltTab(text) {
+    var lines = text.split("\n")
+    var unbind = /^\s*hl\.unbind\("ALT \+ (SHIFT \+ )?TAB"\)\s*$/
+    var comment = /^\s*--/
+    var ours = []
+    for (var i = 0; i < lines.length; i++) {
+      if (/glide:(next|prev)/.test(lines[i])) ours[i] = true
+      if (/^\s*hl\.on\("input\.keyboard\.key"/.test(lines[i])) {
+        var end = i
+        while (end < lines.length && !/^end\)\s*$/.test(lines[end])) end++
+        if (end === lines.length) return null
+        if (lines.slice(i, end + 1).join("\n").indexOf("glide:pick") < 0) continue
+        for (var k = i; k <= end; k++) ours[k] = true
+        i = end
+      }
+    }
+    var first = -1, last = -1
+    for (var j = 0; j < lines.length; j++) {
+      if (!ours[j]) continue
+      if (first < 0) first = j
+      last = j
+    }
+    if (first < 0) return null
+    for (var m = first; m <= last; m++) {
+      if (!ours[m] && !comment.test(lines[m]) && !unbind.test(lines[m]) && lines[m].trim() !== "") return null
+    }
+    while (first > 0 && (comment.test(lines[first - 1]) || unbind.test(lines[first - 1]))) first--
+    lines.splice(first, last - first + 1)
+    // Leave one blank line where the block was, not two.
+    if (first > 0 && lines[first - 1].trim() === "" && (first === lines.length || lines[first].trim() === ""))
+      lines.splice(first - 1, 1)
+    return lines.join("\n")
+  }
+
+  // Takes the Alt+Tab lines back out of bindings.lua, after a backup, so
+  // Alt+Tab is stock Omarchy's again.
+  function removeAltTab() {
+    if (root.fixing !== "") return
+    var next = root.withoutAltTab(root.bindingsText)
+    root.fixError = ""
+    if (next === null) {
+      console.warn("glide: could not tell the Alt+Tab lines in " + root.bindingsPath + " apart; remove them by hand")
+      root.fixError = "failed"
+      root.fixErrorWhat = "alttab"
+      return
+    }
+    root.fixing = "alttab"
+    fixProc.command = ["bash", "-c",
+      "set -e; " +
+      "f=\"$HOME/.config/hypr/bindings.lua\"; " +
+      "cp \"$f\" \"$f.bak.glide.$(date +%s)\"; " +
+      "printf '%s' \"$1\" > \"$f\"; " +
+      "hyprctl reload >/dev/null",
+      "glide-setup", next]
     fixProc.running = true
   }
 
@@ -727,6 +832,8 @@ Item {
       root.fixing = ""
       // 126/127 from pkexec: the password prompt was dismissed.
       if (code !== 0) root.fixError = (code === 126 || code === 127) ? "cancelled" : "failed"
+      if (code !== 0) root.fixErrorWhat = what
+      if (what === "alttab") bindingsFile.reload()
       if (code !== 0 && fixErrors.text) console.warn("glide: setup (" + what + "): " + fixErrors.text.trim())
       if (what === "access" && code === 0) root.restartReader()
       root.refreshSetup()
@@ -896,14 +1003,19 @@ Item {
           duration: root.moveDuration
           easing.type: Easing.OutCubic
         }
-        readonly property bool hasNeighbour: {
-          var next = root.selectedIndex + (root.swipeProgress > 0 ? 1 : -1)
-          return root.settings.wrapSwipe || (next >= 0 && next < root.windows.length)
+        // The tile the next step lands on. In the "mixed" order it can sit
+        // either side, so the lean heads toward wherever it is on screen.
+        readonly property Item neighbour: {
+          root.cycle
+          tileRepeater.count
+          var i = root.swipeProgress === 0 ? -1 : root.neighbourIndex(root.swipeProgress > 0 ? 1 : -1)
+          return i >= 0 && i !== root.selectedIndex ? tileRepeater.itemAt(i) : null
         }
-        readonly property real lean: target
-          ? root.swipeProgress * root.leanShare * (target.width + root.gap) * (hasNeighbour ? 1 : 0.25)
-            * (Commons.I18n.rightToLeft ? -1 : 1)
-          : 0
+        readonly property real lean: !target ? 0
+          : neighbour
+            ? Math.abs(root.swipeProgress) * root.leanShare * (target.width + root.gap) * (neighbour.x > target.x ? 1 : -1)
+            : root.swipeProgress * root.leanShare * (target.width + root.gap) * 0.25
+              * (Commons.I18n.rightToLeft ? -1 : 1)
         visible: target !== null
         x: baseX + lean + carry
         y: target ? tiles.y + target.y - target.height * grow / 2 : 0

@@ -58,17 +58,10 @@ Item {
     return Commons.Color.warning
   }
 
-  // Whether the user's Hyprland bindings already send Alt+Tab here.
-  property bool altTabBound: false
-  FileView {
-    id: bindingsFile
-    path: Quickshell.env("HOME") + "/.config/hypr/bindings.lua"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.altTabBound = text().indexOf("glide:next") >= 0
-    onLoadFailed: function(error) { root.altTabBound = false }
-  }
+  // Whether the user's Hyprland bindings send Alt+Tab here.
+  readonly property bool altTabBound: root.service ? root.service.altTabBound : false
+  readonly property bool altTabFailed: !!root.service && root.service.fixError !== ""
+    && root.service.fixErrorWhat === "alttab"
 
   readonly property string fixing: root.service ? root.service.fixing : ""
   readonly property var conflicts: root.service ? root.service.conflicts : []
@@ -78,12 +71,6 @@ Item {
     var c = root.conflicts[0]
     var file = String(c.file).replace(Quickshell.env("HOME"), "~")
     return strings.t("setup.gesture.hint").arg(file).arg(Commons.I18n.formatNumber(c.line, 0))
-  }
-
-  Connections {
-    target: root.service
-    // The Alt+Tab lines were just added: read bindings.lua again.
-    function onFixingChanged() { if (root.fixing === "") bindingsFile.reload() }
   }
 
   component PlainText: Text {
@@ -498,11 +485,12 @@ Item {
           Row_ {
             enabled: root.swipeOn
             label: strings.t("swipe.order")
-            hint: strings.t("swipe.order.hint")
+            hint: strings.t("order.hint." + (root.settings.swipeOrder || "position"))
             Choice {
               options: [
                 { value: "position", label: strings.t("swipe.order.position") },
-                { value: "recent", label: strings.t("swipe.order.recent") }
+                { value: "recent", label: strings.t("swipe.order.recent") },
+                { value: "mixed", label: strings.t("swipe.order.mixed") }
               ]
               value: root.settings.swipeOrder || "position"
               onChanged: function(v) { root.set("swipeOrder", v) }
@@ -544,21 +532,21 @@ Item {
         SectionTitle { text: strings.t("section.alttab") }
 
         Group {
-          Row_ {
+          SwitchRow {
             label: strings.t("alttab.label")
-            hint: root.altTabBound ? strings.t("alttab.bound") : strings.t("alttab.hint")
-            Button {
-              visible: !root.altTabBound
-              text: root.fixing === "alttab" ? strings.t("setup.working") : strings.t("alttab.add")
-              bordered: true
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onClicked: if (root.service) root.service.setUpAltTab()
+            hint: root.fixing === "alttab" ? strings.t("setup.working")
+              : root.altTabFailed ? strings.t("alttab.error")
+              : root.altTabBound ? strings.t("alttab.bound") : strings.t("alttab.hint")
+            checked: root.altTabBound
+            onActivated: {
+              if (!root.service || root.fixing !== "") return
+              if (root.altTabBound) root.service.removeAltTab()
+              else root.service.setUpAltTab()
             }
           }
           Divider {}
           Row_ {
+            enabled: root.altTabBound
             label: strings.t("alttab.previews")
             hint: strings.t("alttab.previews.hint")
             Choice {
@@ -573,11 +561,13 @@ Item {
           Divider {}
           Row_ {
             label: strings.t("swipe.order")
-            hint: strings.t("alttab.order.hint")
+            enabled: root.altTabBound
+            hint: strings.t("order.hint." + (root.settings.altTabOrder || "recent"))
             Choice {
               options: [
                 { value: "recent", label: strings.t("swipe.order.recent") },
-                { value: "position", label: strings.t("swipe.order.position") }
+                { value: "position", label: strings.t("swipe.order.position") },
+                { value: "mixed", label: strings.t("swipe.order.mixed") }
               ]
               value: root.settings.altTabOrder || "recent"
               onChanged: function(v) { root.set("altTabOrder", v) }
@@ -585,6 +575,7 @@ Item {
           }
           Divider {}
           Row_ {
+            enabled: root.altTabBound
             label: strings.t("alttab.scope")
             Choice {
               options: [
@@ -597,6 +588,7 @@ Item {
           }
           Divider {}
           SliderRow {
+            enabled: root.altTabBound
             label: strings.t("alttab.delay")
             valueText: root.withNumber("alttab.delay.value", root.settings.altTabDelay === undefined ? 140 : root.settings.altTabDelay)
             hint: strings.t("alttab.delay.hint")

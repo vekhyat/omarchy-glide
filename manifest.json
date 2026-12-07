@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.vekhyat.glide",
   "name": "Glide",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "vekhyat",
   "license": "MIT",
   "description": "Windows-style three-finger swipe between the windows on the current workspace, with live previews that follow your fingers. Optional Alt+Tab with previews.",
